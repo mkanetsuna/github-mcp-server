@@ -20,6 +20,7 @@ import (
 	mcplog "github.com/github/github-mcp-server/pkg/log"
 	"github.com/github/github-mcp-server/pkg/raw"
 	"github.com/github/github-mcp-server/pkg/scopes"
+	"github.com/github/github-mcp-server/pkg/tokenmanager"
 	"github.com/github/github-mcp-server/pkg/translations"
 	gogithub "github.com/google/go-github/v79/github"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -35,6 +36,10 @@ type MCPServerConfig struct {
 
 	// GitHub Token to authenticate with the GitHub API
 	Token string
+
+	// TokenManager manages OAuth token lifecycle (refresh, etc.)
+	// Optional - only used when OAuth authentication is enabled
+	TokenManager *tokenmanager.Manager
 
 	// EnabledToolsets is a list of toolsets to enable
 	// See: https://github.com/github/github-mcp-server?tab=readme-ov-file#tool-configuration
@@ -95,16 +100,35 @@ func createGitHubClients(cfg MCPServerConfig, apiHost apiHost) (*githubClients, 
 	restClient.BaseURL = apiHost.baseRESTURL
 	restClient.UploadURL = apiHost.uploadURL
 
+	// If OAuth token manager is available, wrap the HTTP client
+	if cfg.TokenManager != nil {
+		wrappedClient := cfg.TokenManager.WrapHTTPClient(restClient.Client())
+		restClient = gogithub.NewClient(wrappedClient).WithAuthToken(cfg.Token)
+		restClient.UserAgent = fmt.Sprintf("github-mcp-server/%s", cfg.Version)
+		restClient.BaseURL = apiHost.baseRESTURL
+		restClient.UploadURL = apiHost.uploadURL
+	}
+
 	// Construct GraphQL client
 	// We use NewEnterpriseClient unconditionally since we already parsed the API host
-	gqlHTTPClient := &http.Client{
-		Transport: &bearerAuthTransport{
-			transport: &github.GraphQLFeaturesTransport{
-				Transport: http.DefaultTransport,
-			},
-			token: cfg.Token,
+	baseTransport := &bearerAuthTransport{
+		transport: &github.GraphQLFeaturesTransport{
+			Transport: http.DefaultTransport,
 		},
+		token: cfg.Token,
 	}
+
+	var gqlHTTPClient *http.Client
+	if cfg.TokenManager != nil {
+		gqlHTTPClient = cfg.TokenManager.WrapHTTPClient(&http.Client{
+			Transport: baseTransport,
+		})
+	} else {
+		gqlHTTPClient = &http.Client{
+			Transport: baseTransport,
+		}
+	}
+
 	gqlClient := githubv4.NewEnterpriseClient(apiHost.graphqlURL.String(), gqlHTTPClient)
 
 	// Create raw content client (shares REST client's HTTP transport)
@@ -296,6 +320,10 @@ type StdioServerConfig struct {
 	// GitHub Token to authenticate with the GitHub API
 	Token string
 
+	// TokenManager manages OAuth token lifecycle (refresh, etc.)
+	// Optional - only used when OAuth authentication is enabled
+	TokenManager *tokenmanager.Manager
+
 	// EnabledToolsets is a list of toolsets to enable
 	// See: https://github.com/github/github-mcp-server?tab=readme-ov-file#tool-configuration
 	EnabledToolsets []string
@@ -382,6 +410,7 @@ func RunStdioServer(cfg StdioServerConfig) error {
 		Version:           cfg.Version,
 		Host:              cfg.Host,
 		Token:             cfg.Token,
+		TokenManager:      cfg.TokenManager,
 		EnabledToolsets:   cfg.EnabledToolsets,
 		EnabledTools:      cfg.EnabledTools,
 		EnabledFeatures:   cfg.EnabledFeatures,

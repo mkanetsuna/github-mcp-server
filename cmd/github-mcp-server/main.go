@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,7 +9,9 @@ import (
 	"time"
 
 	"github.com/github/github-mcp-server/internal/ghmcp"
+	"github.com/github/github-mcp-server/pkg/auth"
 	"github.com/github/github-mcp-server/pkg/github"
+	"github.com/github/github-mcp-server/pkg/tokenmanager"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -32,11 +35,111 @@ var (
 		Short: "Start stdio server",
 		Long:  `Start a server that communicates via standard input/output streams using JSON-RPC messages.`,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			token := viper.GetString("personal_access_token")
-			if token == "" {
-				return errors.New("GITHUB_PERSONAL_ACCESS_TOKEN not set")
+			// Determine authentication method
+			pat := viper.GetString("personal_access_token")
+			useOAuth := viper.GetBool("oauth")
+
+			var finalToken string
+			var tokenManager *tokenmanager.Manager
+
+			if pat != "" {
+				// Backward compatibility: PAT takes precedence if set
+				finalToken = pat
+			} else if useOAuth {
+				// OAuth authentication flow
+				clientID := viper.GetString("oauth_client_id")
+				if clientID == "" {
+					clientID = auth.DefaultClientID
+					if clientID == "" {
+						return errors.New("OAuth client ID not configured. Please set GITHUB_OAUTH_CLIENT_ID or use --oauth-client-id flag. See .env.example for setup instructions.")
+					}
+				}
+				clientSecret := viper.GetString("oauth_client_secret")
+				if clientSecret == "" {
+					clientSecret = auth.DefaultClientSecret
+					if clientSecret == "" {
+						return errors.New("OAuth client secret not configured. Please set GITHUB_OAUTH_CLIENT_SECRET or use --oauth-client-secret flag. See .env.example for setup instructions.")
+					}
+				}
+				tokenPath := viper.GetString("oauth_token_path")
+				if tokenPath == "" {
+					tokenPath = auth.GetDefaultTokenPath()
+				}
+
+				// Initialize token storage
+				storage, err := auth.NewTokenStorage(tokenPath)
+				if err != nil {
+					return fmt.Errorf("failed to init token storage: %w", err)
+				}
+
+				host := viper.GetString("host")
+				if host == "" {
+					host = "github.com"
+				}
+
+				// Load existing token
+				var token *auth.Token
+				if !viper.GetBool("reauth") {
+					token, err = storage.Load(host)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to load token: %v\n", err)
+					}
+				}
+
+				// If no token or invalid, start OAuth flow
+				if token == nil || !token.IsValid() {
+					fmt.Fprintf(os.Stderr, "Starting OAuth authentication...\n")
+
+					// Calculate required scopes
+					var enabledToolsets []string
+					if viper.IsSet("toolsets") {
+						if err := viper.UnmarshalKey("toolsets", &enabledToolsets); err != nil {
+							return fmt.Errorf("failed to unmarshal toolsets: %w", err)
+						}
+					}
+
+					scopes := auth.GetRequiredScopes(enabledToolsets)
+
+					oauthConfig := &auth.OAuthConfig{
+						ClientID:     clientID,
+						ClientSecret: clientSecret,
+						Scopes:       scopes,
+						RedirectURL:  fmt.Sprintf("http://localhost:%d/callback", viper.GetInt("oauth_callback_port")),
+						AuthURL:      getAuthURL(host),
+						TokenURL:     getTokenURL(host),
+					}
+
+					flow := auth.NewOAuthFlow(oauthConfig)
+					token, err = flow.StartFlow(context.Background(), viper.GetInt("oauth_callback_port"))
+					if err != nil {
+						return fmt.Errorf("OAuth authentication failed: %w", err)
+					}
+
+					if err := storage.Save(host, token); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to save token: %v\n", err)
+					}
+
+					fmt.Fprintf(os.Stderr, "✓ Authentication successful!\n")
+				}
+
+				// Create token manager
+				tokenManager = tokenmanager.NewManager(storage, &auth.OAuthConfig{
+					ClientID:     clientID,
+					ClientSecret: clientSecret,
+					AuthURL:      getAuthURL(host),
+					TokenURL:     getTokenURL(host),
+				}, host, token)
+
+				// Get valid token (refresh if necessary)
+				finalToken, err = tokenManager.GetValidToken(context.Background())
+				if err != nil {
+					return fmt.Errorf("failed to get valid token: %w", err)
+				}
+			} else {
+				return errors.New("no authentication configured: set GITHUB_PERSONAL_ACCESS_TOKEN or use --oauth")
 			}
 
+			// Parse toolsets, tools, and features
 			// If you're wondering why we're not using viper.GetStringSlice("toolsets"),
 			// it's because viper doesn't handle comma-separated values correctly for env
 			// vars when using GetStringSlice.
@@ -50,9 +153,7 @@ var (
 					return fmt.Errorf("failed to unmarshal toolsets: %w", err)
 				}
 			}
-			// else: enabledToolsets stays nil, meaning "use defaults"
 
-			// Parse tools (similar to toolsets)
 			var enabledTools []string
 			if viper.IsSet("tools") {
 				if err := viper.UnmarshalKey("tools", &enabledTools); err != nil {
@@ -60,7 +161,6 @@ var (
 				}
 			}
 
-			// Parse enabled features (similar to toolsets)
 			var enabledFeatures []string
 			if viper.IsSet("features") {
 				if err := viper.UnmarshalKey("features", &enabledFeatures); err != nil {
@@ -72,7 +172,8 @@ var (
 			stdioServerConfig := ghmcp.StdioServerConfig{
 				Version:              version,
 				Host:                 viper.GetString("host"),
-				Token:                token,
+				Token:                finalToken,
+				TokenManager:         tokenManager,
 				EnabledToolsets:      enabledToolsets,
 				EnabledTools:         enabledTools,
 				EnabledFeatures:      enabledFeatures,
@@ -112,6 +213,14 @@ func init() {
 	rootCmd.PersistentFlags().Bool("insiders", false, "Enable insiders features")
 	rootCmd.PersistentFlags().Duration("repo-access-cache-ttl", 5*time.Minute, "Override the repo access cache TTL (e.g. 1m, 0s to disable)")
 
+	// OAuth authentication flags
+	rootCmd.PersistentFlags().Bool("oauth", false, "Use OAuth authentication instead of PAT")
+	rootCmd.PersistentFlags().String("oauth-client-id", "", "OAuth App client ID (uses default if empty)")
+	rootCmd.PersistentFlags().String("oauth-client-secret", "", "OAuth App client secret (uses default if empty)")
+	rootCmd.PersistentFlags().String("oauth-token-path", "", "Path to OAuth token storage")
+	rootCmd.PersistentFlags().Int("oauth-callback-port", 8080, "Local port for OAuth callback")
+	rootCmd.PersistentFlags().Bool("reauth", false, "Force re-authentication (use with --oauth)")
+
 	// Bind flag to viper
 	_ = viper.BindPFlag("toolsets", rootCmd.PersistentFlags().Lookup("toolsets"))
 	_ = viper.BindPFlag("tools", rootCmd.PersistentFlags().Lookup("tools"))
@@ -126,6 +235,12 @@ func init() {
 	_ = viper.BindPFlag("lockdown-mode", rootCmd.PersistentFlags().Lookup("lockdown-mode"))
 	_ = viper.BindPFlag("insiders", rootCmd.PersistentFlags().Lookup("insiders"))
 	_ = viper.BindPFlag("repo-access-cache-ttl", rootCmd.PersistentFlags().Lookup("repo-access-cache-ttl"))
+	_ = viper.BindPFlag("oauth", rootCmd.PersistentFlags().Lookup("oauth"))
+	_ = viper.BindPFlag("oauth_client_id", rootCmd.PersistentFlags().Lookup("oauth-client-id"))
+	_ = viper.BindPFlag("oauth_client_secret", rootCmd.PersistentFlags().Lookup("oauth-client-secret"))
+	_ = viper.BindPFlag("oauth_token_path", rootCmd.PersistentFlags().Lookup("oauth-token-path"))
+	_ = viper.BindPFlag("oauth_callback_port", rootCmd.PersistentFlags().Lookup("oauth-callback-port"))
+	_ = viper.BindPFlag("reauth", rootCmd.PersistentFlags().Lookup("reauth"))
 
 	// Add subcommands
 	rootCmd.AddCommand(stdioCmd)
@@ -152,4 +267,20 @@ func wordSepNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		name = strings.ReplaceAll(name, sep, to)
 	}
 	return pflag.NormalizedName(name)
+}
+
+// getAuthURL returns the OAuth authorization URL for the given host
+func getAuthURL(host string) string {
+	if host == "" || host == "github.com" {
+		return "https://github.com/login/oauth/authorize"
+	}
+	return fmt.Sprintf("https://%s/login/oauth/authorize", host)
+}
+
+// getTokenURL returns the OAuth token URL for the given host
+func getTokenURL(host string) string {
+	if host == "" || host == "github.com" {
+		return "https://github.com/login/oauth/access_token"
+	}
+	return fmt.Sprintf("https://%s/login/oauth/access_token", host)
 }

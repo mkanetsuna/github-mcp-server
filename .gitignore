@@ -23,3 +23,8 @@ e2e.test
 
 .history
 conformance-report/
+
+# Environment variables (contains OAuth secrets)
+.env
+.env.local
+.env.*.local
