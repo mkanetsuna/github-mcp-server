@@ -179,8 +179,9 @@ GitHub Enterprise Server does not support remote server hosting. Please refer to
 
 1. To run the server in a container, you will need to have [Docker](https://www.docker.com/) installed.
 2. Once Docker is installed, you will also need to ensure Docker is running. The Docker image is available at `ghcr.io/github/github-mcp-server`. The image is public; if you get errors on pull, you may have an expired token and need to `docker logout ghcr.io`.
-3. Lastly you will need to [Create a GitHub Personal Access Token](https://github.com/settings/personal-access-tokens/new).
-The MCP server can use many of the GitHub APIs, so enable the permissions that you feel comfortable granting your AI tools (to learn more about access tokens, please check out the [documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)).
+3. Choose your authentication method:
+   - **OAuth (Recommended)**: More secure with automatic token refresh. See [OAuth Authentication](#oauth-authentication-local-server) section below.
+   - **Personal Access Token (PAT)**: [Create a GitHub Personal Access Token](https://github.com/settings/personal-access-tokens/new). Enable the permissions that you feel comfortable granting your AI tools (to learn more about access tokens, please check out the [documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)).
 
 <details><summary><b>Handling PATs Securely</b></summary>
 
@@ -237,6 +238,81 @@ To keep your GitHub PAT secure and reusable across different MCP hosts:
   ```
 
 </details>
+
+### OAuth Authentication (Local Server)
+
+The local MCP server supports OAuth 2.0 authentication for a more secure and user-friendly experience compared to Personal Access Tokens.
+
+#### Benefits of OAuth
+
+- **Automatic token refresh**: No need to manually regenerate expired tokens
+- **Browser-based authentication**: Familiar GitHub login flow
+- **Revocable access**: Easy to revoke from GitHub settings
+- **Scoped permissions**: Only request permissions your tools need
+
+#### Setup
+
+1. **Create a GitHub OAuth App**:
+   - Go to https://github.com/settings/developers
+   - Click "New OAuth App"
+   - **Application name**: `github-mcp-server (personal)`
+   - **Homepage URL**: `https://github.com/github/github-mcp-server`
+   - **Authorization callback URL**: `http://localhost:8080/callback`
+   - Click "Register application"
+   - Copy the **Client ID** and generate a **Client Secret**
+
+2. **Configure environment variables**:
+   ```bash
+   # Copy the example file
+   cp .env.example .env
+
+   # Edit .env and add your credentials:
+   # GITHUB_OAUTH_CLIENT_ID=your_client_id_here
+   # GITHUB_OAUTH_CLIENT_SECRET=your_client_secret_here
+   ```
+
+3. **Start the server with OAuth**:
+   ```bash
+   # Load environment variables
+   source .env
+
+   # Start with OAuth authentication
+   github-mcp-server stdio --oauth
+   ```
+
+4. **Authenticate**:
+   - A browser window will open automatically
+   - Log in to GitHub and authorize the application
+   - Return to the terminal - the server will start automatically
+
+#### Token Storage
+
+OAuth tokens are securely stored at `~/.config/github-mcp-server/tokens.json` with restricted file permissions (0600). The server automatically refreshes expired tokens.
+
+#### Re-authentication
+
+If you need to re-authenticate (e.g., to grant new scopes):
+
+```bash
+source .env
+github-mcp-server stdio --oauth --reauth
+```
+
+#### Configuration Options
+
+| Flag | Environment Variable | Default |
+|------|---------------------|---------|
+| `--oauth` | `GITHUB_OAUTH` | `false` |
+| `--oauth-client-id` | `GITHUB_OAUTH_CLIENT_ID` | Required |
+| `--oauth-client-secret` | `GITHUB_OAUTH_CLIENT_SECRET` | Required |
+| `--oauth-token-path` | `GITHUB_OAUTH_TOKEN_PATH` | `~/.config/github-mcp-server/tokens.json` |
+| `--oauth-callback-port` | `GITHUB_OAUTH_CALLBACK_PORT` | `8080` |
+
+#### Revoking Access
+
+To revoke the OAuth app's access, visit: https://github.com/settings/applications
+
+---
 
 ### GitHub Enterprise Server and Enterprise Cloud with data residency (ghe.com)
 
